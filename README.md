@@ -1,0 +1,57 @@
+# mhxy-daily-runner
+
+适用于 **macOS + 梦幻西游手游桌面/客户端（`com.netease.my`）** 的 Antigravity Agent Skill 与本地极速自动化脚本，采用**纯启动 / 纯交接模式**与原生 Apple Vision OCR，严格区分**每日任务**与**每周任务**。
+
+## 功能概览
+
+| 周期 | 脚本 | 任务内容 | 预计耗时 | 日志目录 |
+| :--- | :--- | :--- | :--- | :--- |
+| **每日一次** | `scripts/mhxy_daily.py` | 师门任务（10/10）→ 宝图任务（10/10）→ 秘境降妖（25 关）→ 运镖（3/3）→ 自动领取达标活跃宝箱 | 约 30–35 分钟 | `logs/daily/` |
+| **每周一次** | `scripts/mhxy_weekly_kaogu.py` | 任务栏考古/工坊任务（20 环，遇古籍双选/举人答题自动截图暂停交由人工/Agent 精准作答） | 约 8–12 分钟 | `logs/weekly/` |
+
+## 核心特性
+
+- **纯启动 / 纯交接**：充分信任游戏自带的自动寻路、自动战斗与自动完成机制，整个 30 分钟流程仅在必要交接点点击约 20 次，绝不乱序或中途打断。
+- **本地原生 Vision OCR**：基于 `scripts/vision_ocr.swift` 的常驻服务（首次运行自动编译），热帧识别约 `0.3s`，零云端依赖。
+- **无打扰后台监控**：等待期通过 `CGWindowID` 后台截屏不抢焦点，仅在点击按键的瞬间短暂置顶游戏窗口；自动挂载 `caffeinate` 防息屏锁屏。
+- **动态窗口归一化坐标**：窗口任意移动或缩放均可精准点击，不依赖固定屏幕分辨率。
+
+## 环境要求（macOS）
+
+1. macOS + Python 3（需安装 `pyobjc-framework-Quartz`，系统通常可 `pip3 install pyobjc-framework-Quartz`）
+2. Xcode Command Line Tools（提供 `swiftc`，首次运行自动编译 `scripts/vision_ocr.swift`；如未安装可运行 `xcode-select --install`）
+3. 在「系统设置 → 隐私与安全性」中为终端 / Antigravity 开启**屏幕录制**与**辅助功能**权限。
+
+## 作为 Antigravity 全局 Skill 安装
+
+将本仓库克隆到 `~/.gemini/config/skills/mhxy-daily-runner`：
+
+```bash
+git clone <你的私有仓库地址> ~/.gemini/config/skills/mhxy-daily-runner
+```
+
+安装完成后，在任意 Antigravity 对话中直接输入口令即可：
+- `执行日常任务` / `跑今天的日常`
+- `只跑秘境和运镖`
+- `测试日常脚本`（安全干跑，只截屏识别不点击）
+- `执行每周考古` / `跑考古任务`
+
+## 手动命令行运行
+
+```bash
+# 每日四项日常（含自动领活跃宝箱）
+python3 scripts/mhxy_daily.py
+
+# 安全测试（仅后台识别，不点击鼠标）
+python3 scripts/mhxy_daily.py --dry-run
+
+# 仅跑部分日常 / 不领活跃宝箱
+python3 scripts/mhxy_daily.py --tasks mijing,yunbiao --no-claim-chests
+
+# 每周一次考古（20 环）
+python3 scripts/mhxy_weekly_kaogu.py
+```
+
+## 说明
+
+本仓库仅供个人在 macOS 上学习 UI 自动化与跨设备备份使用，请遵守相关软件与游戏服务条款。

@@ -1,0 +1,12 @@
+# 运行日志与临时截图（含个人角色进度，不纳入版本库）
+logs/
+*.png
+*.jpg
+
+# 编译产物（各 Mac 首次运行自动用 swiftc 编译生成）
+scripts/vision_ocr
+
+# Python 缓存与 macOS 系统文件
+__pycache__/
+*.pyc
+.DS_Store
