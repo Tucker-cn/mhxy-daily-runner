@@ -1,6 +1,6 @@
 # mhxy-daily-runner
 
-适用于 **macOS + 梦幻西游手游桌面/客户端（`com.netease.my`）** 的 Antigravity Agent Skill 与本地极速自动化脚本，采用**纯启动 / 纯交接模式**与原生 Apple Vision OCR，严格区分**每日任务**与**每周任务**。
+适用于 **macOS + 梦幻西游手游桌面/客户端（`com.netease.my`）** 的 Antigravity Agent Skill 与本地极速自动化脚本，采用**纯启动 / 纯交接模式**与原生 Apple Vision OCR，只能自动完成师门-宝图-秘境-运镖四个日常任务和自动完成工坊任务。
 
 ## 功能概览
 
