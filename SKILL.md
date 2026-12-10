@@ -3,7 +3,7 @@ name: mhxy-daily-runner
 description: >-
   Run and monitor local macOS Fantasy Westward Journey (梦幻西游手游) automation scripts.
   Use this skill whenever the user says "执行日常任务", "跑今天的日常", "梦幻西游日常",
-  "测试日常脚本", or "执行每周考古" / "跑考古任务".
+  "测试日常脚本", "执行每周考古" / "跑考古任务", or "挖铲子" / "使用洛阳铲和分金铲" / "卖高仿和赝品古董".
 ---
 
 # 梦幻西游手游自动化执行技能（mhxy-daily-runner）
@@ -20,6 +20,9 @@ description: >-
 - **每周考古任务（一周一次，20 环）**：[mhxy_weekly_kaogu.py](./scripts/mhxy_weekly_kaogu.py)
   - 需先在游戏内接取本周考古任务（任务栏出现 `考古-...` 或 `工坊-...`）
   - 独立日志：`logs/weekly/kaogu_YYYY-Www_YYYY-MM-DD_HHMMSS.md`
+- **挖铲子与清理古董（按需独立执行）**：[mhxy_shovels.py](./scripts/mhxy_shovels.py)
+  - 自动用完包裹内的「洛阳铲」和「分金铲」（各 10 次，自动检测活力余额），并将挖出的「高仿」与「赝品」古董自动寻路售卖给洛阳杂货商人（绝不触碰真品）
+  - 独立日志：`logs/shovels/shovels_YYYY-MM-DD_HHMMSS.md`
 - **本地常驻 OCR 服务**：[vision_ocr.swift](./scripts/vision_ocr.swift)
 
 ## 口令映射与执行命令
@@ -44,6 +47,15 @@ description: >-
    python3 <SKILL_DIR>/scripts/mhxy_weekly_kaogu.py
    ```
    - 若以退出码 `2` 退出，表示遇到银瓶师姐古籍双选或吴举人答题等需判断的界面：立即读取 `<SKILL_DIR>/kaogu_need_help.png`，选出正确答案点击后再次运行 `python3 <SKILL_DIR>/scripts/mhxy_weekly_kaogu.py` 续跑直至全部 20 环完成。
+5. **挖洛阳铲/分金铲并售卖高仿与赝品古董**（用户说「挖铲子」「使用洛阳铲和分金铲」「卖高仿和赝品古董」）：
+   ```bash
+   # 一键先挖完洛阳铲/分金铲，再把高仿与赝品古董全卖给洛阳杂货商人
+   python3 <SKILL_DIR>/scripts/mhxy_shovels.py --mode all
+
+   # 仅挖铲子 / 仅卖高仿与赝品古董
+   python3 <SKILL_DIR>/scripts/mhxy_shovels.py --mode dig
+   python3 <SKILL_DIR>/scripts/mhxy_shovels.py --mode sell
+   ```
 
 ## 运行与监控规范
 

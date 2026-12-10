@@ -8,6 +8,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **每日一次** | `scripts/mhxy_daily.py` | 师门任务（10/10）→ 宝图任务（10/10）→ 秘境降妖（25 关）→ 运镖（3/3）→ 自动领取达标活跃宝箱 | 约 30–35 分钟 | `logs/daily/` |
 | **每周一次** | `scripts/mhxy_weekly_kaogu.py` | 任务栏考古/工坊任务（20 环，遇古籍双选/举人答题自动截图暂停交由人工/Agent 精准作答） | 约 8–12 分钟 | `logs/weekly/` |
+| **按需独立** | `scripts/mhxy_shovels.py` | 自动用完包裹内「洛阳铲 / 分金铲」（各 10 次）并将「高仿 / 赝品」古董卖给洛阳杂货商人（不碰真品） | 约 3–4 分钟 | `logs/shovels/` |
 
 ## 核心特性
 
@@ -35,6 +36,7 @@ git clone <你的私有仓库地址> ~/.gemini/config/skills/mhxy-daily-runner
 - `只跑秘境和运镖`
 - `测试日常脚本`（安全干跑，只截屏识别不点击）
 - `执行每周考古` / `跑考古任务`
+- `挖铲子` / `卖高仿和赝品古董`
 
 ## 手动命令行运行
 
@@ -50,6 +52,9 @@ python3 scripts/mhxy_daily.py --tasks mijing,yunbiao --no-claim-chests
 
 # 每周一次考古（20 环）
 python3 scripts/mhxy_weekly_kaogu.py
+
+# 挖洛阳铲/分金铲 + 售卖高仿/赝品古董（可选 --mode dig 或 --mode sell）
+python3 scripts/mhxy_shovels.py --mode all
 ```
 
 ## 说明
