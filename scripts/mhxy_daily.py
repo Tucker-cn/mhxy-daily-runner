@@ -382,12 +382,18 @@ def ensure_auto_combat(ctrl: GameController, bounds, items: List[OCRBox]) -> boo
 
 
 def dismiss_blocking_popups(ctrl: GameController, bounds, items: List[OCRBox]) -> bool:
-    """自动关闭常见的干扰弹窗（例如「福利」弹窗），绝不误点物品「使用」。"""
+    """自动关闭常见的干扰弹窗（例如「福利」弹窗、活动说明浮层），绝不误点物品「使用」。"""
     if find_first(items, "每日福利", region=(0.10, 0.25, 0.38, 0.55)) or find_first(
         items, "梦幻刮刮乐", region=(0.60, 0.55, 0.95, 0.85)
     ):
         ctrl.click_norm(0.802, 0.222, "关闭福利弹窗", bounds)
         time.sleep(0.6)
+        return True
+    if find_first(items, "活动时间", region=(0.18, 0.30, 0.45, 0.52)) and find_first(
+        items, "任务形式", region=(0.18, 0.35, 0.45, 0.58)
+    ):
+        ctrl.click_norm(0.50, 0.195, "关闭活动详情浮层", bounds)
+        time.sleep(0.5)
         return True
     return False
 
@@ -658,6 +664,18 @@ def run_baotu(ctrl: GameController, logger: WorkLogger) -> bool:
         if dismiss_blocking_popups(ctrl, bounds, items):
             continue
 
+        # 0. 若仍停留在活动页面（例如点偏触发了活动说明浮层刚关掉），重新定位并点击「宝图任务-参加」
+        if not accepted and is_activity_panel_open(items):
+            t_b, j_b, s_b = find_activity_card_join(items, "宝图任务")
+            if not t_b or "已完成" in s_b or "10/10" in s_b:
+                logger.log("✅ 活动页面确认：宝图任务已完成。")
+                logger.set_task("baotu", "已完成", "活动页面确认完成")
+                return True
+            if j_b:
+                ctrl.click_norm(j_b.cx, j_b.cy, "宝图任务-重新参加", bounds)
+                time.sleep(1.5)
+                continue
+
         # 唯一任务启动点击：店小二「听听无妨」
         listen_btn = find_first(items, "听听无妨", region=(0.70, 0.50, 0.98, 0.85))
         if listen_btn:
@@ -761,6 +779,18 @@ def run_mijing(ctrl: GameController, logger: WorkLogger) -> bool:
         bounds, items = ctrl.capture_and_ocr()
         if dismiss_blocking_popups(ctrl, bounds, items):
             continue
+
+        # 0. 若仍停留在活动页面（例如点偏触发了活动说明浮层刚关掉），重新定位并点击「秘境降妖-参加」
+        if not entered_dungeon and is_activity_panel_open(items):
+            t_m, j_m, s_m = find_activity_card_join(items, "秘境降妖")
+            if not t_m or "已完成" in s_m or "25/25" in s_m:
+                logger.log("✅ 活动页面确认：秘境降妖已完成。")
+                logger.set_task("mijing", "已完成", "活动页面确认完成")
+                return True
+            if j_m:
+                ctrl.click_norm(j_m.cx, j_m.cy, "秘境降妖-重新参加", bounds)
+                time.sleep(1.5)
+                continue
 
         # 1. 云乐游对话 -> 点击「秘境降妖」
         if find_first(items, "云乐游", region=(0.02, 0.85, 0.30, 1.0)) or find_first(
@@ -928,6 +958,18 @@ def run_yunbiao(ctrl: GameController, logger: WorkLogger) -> bool:
         bounds, items = ctrl.capture_and_ocr()
         if dismiss_blocking_popups(ctrl, bounds, items):
             continue
+
+        # 0. 若仍停留在活动页面（例如点偏触发了活动说明浮层刚关掉），重新定位并点击「运镖-参加」
+        if not in_escort_map and is_activity_panel_open(items):
+            t_y, j_y, s_y = find_activity_card_join(items, "运镖")
+            if not t_y or "已完成" in s_y or "3/3" in s_y:
+                logger.log("✅ 活动页面确认：运镖任务已完成。")
+                logger.set_task("yunbiao", "已完成", "活动页面确认完成")
+                return True
+            if j_y:
+                ctrl.click_norm(j_y.cx, j_y.cy, "运镖-重新参加", bounds)
+                time.sleep(1.5)
+                continue
 
         # 1. 押金确认框 -> 立刻点确定
         if find_first(items, "交付押金", region=(0.25, 0.38, 0.75, 0.56)):
