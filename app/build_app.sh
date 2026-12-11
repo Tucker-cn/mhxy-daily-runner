@@ -64,4 +64,8 @@ swiftc -O -parse-as-library \
 codesign --force --deep --sign - "$APP"
 xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
 
+# 5. 刷新 macOS LaunchServices 图标缓存，确保桌面立即显示新图标
+touch "$APP" "$APP/Contents/Info.plist" "$APP/Contents/Resources/AppIcon.icns"
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null || true
+
 echo "✅ 构建完成：$APP"
