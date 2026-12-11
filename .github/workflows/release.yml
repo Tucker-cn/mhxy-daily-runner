@@ -1,0 +1,44 @@
+name: Build and Release macOS App
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build 梦幻助手.app
+        run: |
+          mkdir -p dist
+          bash app/build_app.sh "$PWD/dist"
+          ditto -c -k --sequesterRsrc --keepParent "$PWD/dist/梦幻助手.app" "$PWD/dist/MHXYAssistant-${GITHUB_REF_NAME}-macOS.zip"
+          ls -lh "$PWD/dist"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ZIP_FILE="$PWD/dist/MHXYAssistant-${TAG}-macOS.zip"
+          gh release create "$TAG" "$ZIP_FILE" \
+            --title "梦幻助手 ${TAG} (macOS)" \
+            --notes "### 梦幻助手 macOS 原生桌面版 (${TAG})
+
+          - **纯本地离线运行（0 代理流量）**：内置 Apple Vision OCR，无需云端 AI 监控。
+          - **一键运行日常 / 考古 / 挖铲子卖古董**：支持勾选师门、宝图、秘境、运镖及自动领宝箱。
+          - **新号打不过自动跳过**：秘境 BOSS 或战斗多次失败时自动退出当前任务并继续下一项。
+          - **智能关弹窗 & AppKit 可靠点击**：自动清理升级/福利/战败等弹窗。
+
+          #### 使用方法
+          1. 下载下方 \`MHXYAssistant-${TAG}-macOS.zip\` 并解压，将 \`梦幻助手.app\` 拖到桌面或「应用程序」文件夹。
+          2. 首次打开若系统提示未知开发者，请右键点击「打开」，并在 **系统设置 → 隐私与安全性** 中勾选 **屏幕录制** 与 **辅助功能**。
+          3. 需先将本仓库克隆到 \`~/.gemini/config/skills/mhxy-daily-runner\` 并安装 \`pyobjc-framework-Quartz\`。"
