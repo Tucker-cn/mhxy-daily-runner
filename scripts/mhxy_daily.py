@@ -91,7 +91,7 @@ class WorkLogger:
         now = datetime.datetime.now()
         if status == "进行中" and st["start"] is None:
             st["start"] = now
-        if status in ("已完成", "已跳过（此前已完成）", "失败/中断"):
+        if status in ("已完成", "已跳过（此前已完成）", "已跳过（打不过）", "失败/中断"):
             if st["start"] is None:
                 st["start"] = now
             st["end"] = now
@@ -204,13 +204,51 @@ class GameController:
             self.logger.log("✅ 屏幕已解锁，继续执行任务。")
             time.sleep(1.0)
 
-    def activate_game(self):
+    def activate_game(self) -> bool:
+        """
+        优先使用 AppKit 直接激活游戏进程（<5ms），返回是否原本就处于前台。
+        """
+        pid = getattr(self, "_last_pid", None)
+        try:
+            import AppKit  # type: ignore
+
+            ws = AppKit.NSWorkspace.sharedWorkspace()
+            front = ws.frontmostApplication()
+            if front and (
+                (pid and front.processIdentifier() == pid)
+                or (front.localizedName() in WINDOW_OWNER_NAMES)
+            ):
+                return True
+            if pid:
+                app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
+                if app:
+                    app.activateWithOptions_(AppKit.NSApplicationActivateIgnoringOtherApps)
+                    return False
+        except Exception:
+            pass
         subprocess.run(
             ["osascript", "-e", f'tell application "System Events" to set frontmost of process "{PROCESS_NAME}" to true'],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
         )
+        return False
+
+    def press_escape(self, label: str = "按下ESC关闭界面"):
+        """向游戏窗口发送 ESC 键（用于关闭未知弹窗或无法点到叉号的界面）。"""
+        self.wait_if_locked()
+        if self.dry_run:
+            self.logger.log(f"[DRY-RUN] 计划{label}")
+            return
+        was_front = self.activate_game()
+        time.sleep(0.06 if was_front else 0.22)
+        ev_down = Quartz.CGEventCreateKeyboardEvent(None, 53, True)   # 53 = kVK_Escape
+        ev_up = Quartz.CGEventCreateKeyboardEvent(None, 53, False)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_down)
+        time.sleep(0.05)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev_up)
+        if label:
+            self.logger.log(f"⌨️ {label}")
 
     def get_window_info(self) -> Tuple[Optional[int], Optional[int], int, int, int, int]:
         """
@@ -307,19 +345,20 @@ class GameController:
             self.logger.log(f"[DRY-RUN] 计划点击 {label or '坐标'} norm=({nx:.3f},{ny:.3f}) screen=({int(sx)},{int(sy)})")
             return
         pos = (float(sx), float(sy))
-        # 截屏监控全程后台不置顶；仅在真正需要点击按键的瞬间短暂置顶游戏窗口，确保 100% 命中
-        self.activate_game()
-        time.sleep(0.05)
+        # 截屏监控全程后台不置顶；仅在真正需要点击按键的瞬间短暂置顶游戏窗口
+        # 若窗口原本不在前台，留足 0.22s 让 macOS 完成焦点切换，避免第一次点击被系统吞掉
+        was_front = self.activate_game()
+        time.sleep(0.06 if was_front else 0.22)
         Quartz.CGEventPost(
             Quartz.kCGHIDEventTap,
             Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, pos, Quartz.kCGMouseButtonLeft),
         )
-        time.sleep(0.04)
+        time.sleep(0.05)
         Quartz.CGEventPost(
             Quartz.kCGHIDEventTap,
             Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, pos, Quartz.kCGMouseButtonLeft),
         )
-        time.sleep(0.07)
+        time.sleep(0.08)
         Quartz.CGEventPost(
             Quartz.kCGHIDEventTap,
             Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, pos, Quartz.kCGMouseButtonLeft),
@@ -381,21 +420,135 @@ def ensure_auto_combat(ctrl: GameController, bounds, items: List[OCRBox]) -> boo
     return False
 
 
+def detect_combat_defeat(items: List[OCRBox]) -> Optional[str]:
+    """
+    检测是否出现战败 / 打不过界面或提示（新号常见：战斗失败、挑战失败、提升实力、我要变强等）。
+    返回命中关键词，未命中返回 None。
+    """
+    defeat_keywords = (
+        "战斗失败",
+        "挑战失败",
+        "不幸战败",
+        "少侠请重新来过",
+        "提升实力",
+        "我要变强",
+        "胜败乃兵家常事",
+        "前往提升",
+    )
+    for kw in defeat_keywords:
+        if find_first(items, kw, region=(0.15, 0.10, 0.85, 0.88)):
+            return kw
+    return None
+
+
+def dismiss_defeat_screen(ctrl: GameController, bounds, items: List[OCRBox]) -> bool:
+    """关闭战败结算界面（点确定/返回/关闭或空白处/ESC）。"""
+    for kw in ("确定", "返回", "关闭", "我知道了", "知道了", "取消", "点击空白处继续", "点击屏幕继续"):
+        btn = find_first(items, kw, region=(0.20, 0.55, 0.85, 0.92))
+        if btn:
+            ctrl.click_norm(btn.cx, btn.cy, f"关闭战败界面-{kw}", bounds)
+            time.sleep(0.8)
+            return True
+    ctrl.click_norm(0.50, 0.88, "关闭战败界面-点空白处", bounds)
+    time.sleep(0.6)
+    ctrl.press_escape("关闭战败界面-ESC")
+    time.sleep(0.6)
+    return True
+
+
+def _is_forbidden_item_popup(items: List[OCRBox]) -> bool:
+    """检查画面中是否包含禁止自动点击「使用」的贵重物品名称。"""
+    full = " ".join(b.text for b in items)
+    return any(item in full for item in FORBIDDEN_USE_ITEMS)
+
+
 def dismiss_blocking_popups(ctrl: GameController, bounds, items: List[OCRBox]) -> bool:
-    """自动关闭常见的干扰弹窗（例如「福利」弹窗、活动说明浮层），绝不误点物品「使用」。"""
-    if find_first(items, "每日福利", region=(0.10, 0.25, 0.38, 0.55)) or find_first(
-        items, "梦幻刮刮乐", region=(0.60, 0.55, 0.95, 0.85)
+    """
+    自动关闭常见的干扰弹窗（福利/签到/活动说明/升级/恭喜获得/礼包/战败/通用带关闭按钮的浮层），
+    绝不误点物品「使用」按钮。
+    """
+    # 1. 福利 / 梦幻刮刮乐 / 签到 / 礼包类全屏弹窗
+    if (
+        find_first(items, "每日福利", region=(0.10, 0.20, 0.42, 0.55))
+        or find_first(items, "梦幻刮刮乐", region=(0.55, 0.50, 0.95, 0.88))
+        or find_first(items, "每日签到", region=(0.10, 0.15, 0.50, 0.45))
+        or find_first(items, "限时特惠", region=(0.15, 0.12, 0.85, 0.40))
+        or find_first(items, "首充", region=(0.20, 0.12, 0.80, 0.38))
     ):
-        ctrl.click_norm(0.802, 0.222, "关闭福利弹窗", bounds)
+        ctrl.click_norm(0.802, 0.222, "关闭福利/活动弹窗", bounds)
         time.sleep(0.6)
         return True
+
+    # 2. 活动详情说明浮层
     if find_first(items, "活动时间", region=(0.18, 0.30, 0.45, 0.52)) and find_first(
         items, "任务形式", region=(0.18, 0.35, 0.45, 0.58)
     ):
         ctrl.click_norm(0.50, 0.195, "关闭活动详情浮层", bounds)
         time.sleep(0.5)
         return True
+
+    # 3. 「点击空白处继续 / 点击屏幕继续 / 点击任意处关闭」类遮罩
+    for kw in ("点击空白处", "点击屏幕继续", "点击任意", "点击继续"):
+        if find_first(items, kw, region=(0.20, 0.65, 0.80, 0.96)):
+            ctrl.click_norm(0.50, 0.15, f"关闭遮罩({kw})", bounds)
+            time.sleep(0.6)
+            return True
+
+    # 4. 升级 / 新功能开启 / 恭喜获得 / 成就达成 等新号高频弹窗
+    for kw in ("恭喜获得", "功能开启", "等级提升", "升级奖励", "新手指引", "成就达成"):
+        if find_first(items, kw, region=(0.20, 0.12, 0.80, 0.45)):
+            for btn_kw in ("确定", "知道了", "关闭", "领取", "跳过"):
+                btn = find_first(items, btn_kw, exact=True, region=(0.28, 0.55, 0.72, 0.88))
+                if btn and not (btn_kw == "领取" and _is_forbidden_item_popup(items)):
+                    ctrl.click_norm(btn.cx, btn.cy, f"关闭弹窗({kw}-{btn_kw})", bounds)
+                    time.sleep(0.6)
+                    return True
+            ctrl.click_norm(0.50, 0.14, f"关闭弹窗({kw}-点空白)", bounds)
+            time.sleep(0.6)
+            return True
+
+    # 5. 非运镖、非师门结算、非战斗时的意外「取消 / 暂不 / 下次再说」小弹窗（如推送/组队邀请/购买推荐）
+    if not is_in_combat(items) and not is_activity_panel_open(items):
+        for kw in ("暂不", "下次再说", "不再提示", "拒绝"):
+            btn = find_first(items, kw, region=(0.22, 0.48, 0.78, 0.82))
+            if btn:
+                ctrl.click_norm(btn.cx, btn.cy, f"关闭干扰弹窗({kw})", bounds)
+                time.sleep(0.6)
+                return True
+
     return False
+
+
+def close_overlay_smart(ctrl: GameController, bounds, items: List[OCRBox], attempt: int, name: str = "界面"):
+    """
+    智能关闭当前遮挡的界面/弹窗：
+    - 避免对着同一个无效死坐标连续狂点 10 次；
+    - 依次尝试：弹窗内置按钮 -> 多个常见右上角叉号候选位 -> ESC 键 -> 点顶部空白处。
+    """
+    # 1. 优先找明确的关闭/返回文字按钮（避免误点「使用」）
+    for kw in ("关闭", "返回", "取消", "知道了", "暂不"):
+        btn = find_first(items, kw, exact=True, region=(0.20, 0.55, 0.85, 0.90))
+        if btn:
+            ctrl.click_norm(btn.cx, btn.cy, f"关闭{name}({kw})", bounds)
+            time.sleep(0.6)
+            return
+
+    # 2. 按重试次数轮换策略：先点师门/常规右上角叉号，不奏效就按 ESC 或尝试其他常见叉号位
+    candidates = [
+        ("click", (0.872, 0.298), f"关闭{name}(叉号1)"),
+        ("esc", None, f"关闭{name}(ESC)"),
+        ("click", (0.886, 0.220), f"关闭{name}(叉号2)"),
+        ("click", (0.840, 0.245), f"关闭{name}(叉号3)"),
+        ("click", (0.915, 0.165), f"关闭{name}(叉号4)"),
+        ("click", (0.500, 0.120), f"关闭{name}(点空白处)"),
+    ]
+    kind, pt, lbl = candidates[attempt % len(candidates)]
+    if kind == "esc":
+        ctrl.press_escape(lbl)
+    else:
+        assert pt is not None
+        ctrl.click_norm(pt[0], pt[1], lbl, bounds)
+    time.sleep(0.7)
 
 
 def is_activity_panel_open(items: List[OCRBox]) -> bool:
@@ -406,42 +559,64 @@ def is_activity_panel_open(items: List[OCRBox]) -> bool:
 
 
 def parse_activity_points(items: List[OCRBox]) -> Optional[int]:
-    # 活跃度绿球数字位于底部进度条上方 y ∈ [0.73, 0.82]（满 100 活跃时绿球可右移至 cx≈0.89–0.92）
+    # 活跃度数字通常位于底部进度条上方 y ∈ [0.70, 0.88]（满 100 活跃时可右移至 cx≈0.92）
     for b in items:
-        if 0.22 <= b.cx <= 0.94 and 0.73 <= b.cy <= 0.82:
+        if 0.18 <= b.cx <= 0.95 and 0.70 <= b.cy <= 0.88:
             t = b.text.strip()
+            if "活跃" in t and re.search(r"(?:20|40|60|80|100)活跃", t):
+                continue
             if re.fullmatch(r"\d{1,3}", t):
                 val = int(t)
+                if 0 <= val <= 300:
+                    return val
+            m = re.search(r"活跃度?[:：]?\s*(\d{1,3})", t)
+            if m:
+                val = int(m.group(1))
                 if 0 <= val <= 300:
                     return val
     return None
 
 
-def open_activity_panel(ctrl: GameController, max_retries: int = 5) -> Tuple[Tuple[int, int, int, int], List[OCRBox]]:
-    for _ in range(max_retries):
+def open_activity_panel(ctrl: GameController, max_retries: int = 8) -> Tuple[Tuple[int, int, int, int], List[OCRBox]]:
+    overlay_attempts = 0
+    miss_act_attempts = 0
+    for i in range(max_retries):
         bounds, items = ctrl.capture_and_ocr()
         if is_activity_panel_open(items):
             # 确保处于「日常活动」标签页
             return bounds, items
+        if detect_combat_defeat(items):
+            dismiss_defeat_screen(ctrl, bounds, items)
+            continue
         if dismiss_blocking_popups(ctrl, bounds, items):
             continue
-        # 如果师门界面还开着，先关掉
-        if find_first(items, "自动完成任务", region=(0.55, 0.65, 0.85, 0.80)):
-            ctrl.click_norm(0.872, 0.298, "关闭师门界面", bounds)
-            time.sleep(0.6)
+        # 如果师门界面还开着，智能关闭（不再对着同一个坐标死点 10 次）
+        if find_first(items, "自动完成任务", region=(0.50, 0.60, 0.90, 0.85)) or find_first(
+            items, "门派关系", region=(0.70, 0.60, 0.98, 0.88)
+        ):
+            close_overlay_smart(ctrl, bounds, items, overlay_attempts, "师门界面")
+            overlay_attempts += 1
             continue
-        # 如果秘境地图界面开着，先关掉
-        if find_first(items, "剩余挑战次数", region=(0.40, 0.20, 0.70, 0.35)):
-            ctrl.click_norm(0.868, 0.220, "关闭秘境界面", bounds)
-            time.sleep(0.6)
+        # 如果秘境地图界面开着，智能关闭
+        if find_first(items, "剩余挑战次数", region=(0.35, 0.15, 0.75, 0.38)):
+            close_overlay_smart(ctrl, bounds, items, overlay_attempts + 2, "秘境界面")
+            overlay_attempts += 1
             continue
-        # 如果在普通对话框中，点击左上角「活动」按钮即可直接打开或先点空白处
-        act_btn = find_first(items, "活动", region=(0.20, 0.03, 0.34, 0.14))
+        # 如果界面上能看到顶部「活动」按钮，直接点它
+        act_btn = find_first(items, "活动", region=(0.18, 0.02, 0.36, 0.16))
         if act_btn:
-            ctrl.click_norm(act_btn.cx, act_btn.cy - 0.015, "打开活动页面", bounds)
+            ctrl.click_norm(act_btn.cx, act_btn.cy - 0.012, "打开活动页面", bounds)
+            miss_act_attempts = 0
+            time.sleep(1.0)
+            continue
+        # 找不到「活动」按钮说明当前大概率被未知二级页面/弹窗挡住了 -> 先尝试智能关闭再点活动
+        miss_act_attempts += 1
+        if miss_act_attempts >= 2:
+            close_overlay_smart(ctrl, bounds, items, overlay_attempts, "未知页面")
+            overlay_attempts += 1
         else:
             ctrl.click_norm(0.275, 0.065, "打开活动页面(默认位)", bounds)
-        time.sleep(1.0)
+            time.sleep(1.0)
     return ctrl.capture_and_ocr()
 
 
@@ -486,20 +661,21 @@ def _parse_shimen_tracker(items: List[OCRBox]):
     return tracker, cur, joined
 
 
-def run_shimen(ctrl: GameController, logger: WorkLogger) -> bool:
+def run_shimen(ctrl: GameController, logger: WorkLogger) -> str:
     """
     纯交接模式执行师门任务：
     - 仅负责：活动页点击「参加」-> 师门页点击「去完成/继续任务」-> 静默等待游戏自动跑完 10 环 -> 结算框点击「确定」并关闭师门页。
-    - 过程中不干预游戏内置自动完成，仅在偶发「福利」弹窗或连续 45 秒完全无进展时才做一次温和兜底。
+    - 若遇到战败/打不过或长时间卡住，安全退出当前任务并交接给下一项任务。
+    返回："done" | "skipped" | "failed"
     """
     logger.set_task("shimen", "进行中", "检查活动页面")
     bounds, items = open_activity_panel(ctrl)
     if not is_activity_panel_open(items):
-        bounds, items = open_activity_panel(ctrl, max_retries=5)
+        bounds, items = open_activity_panel(ctrl, max_retries=6)
     if not is_activity_panel_open(items):
-        logger.log("⚠️ 未能打开活动页面，拒绝盲目跳过师门任务。")
+        logger.log("⚠️ 未能打开活动页面，跳过师门任务并继续后续任务。")
         logger.set_task("shimen", "失败/中断", "未能打开活动页面")
-        return False
+        return "failed"
 
     pts = parse_activity_points(items)
     if logger.initial_activity is None and pts is not None:
@@ -509,11 +685,11 @@ def run_shimen(ctrl: GameController, logger: WorkLogger) -> bool:
     if not title or "已完成" in summary or "10/10" in summary:
         logger.log("师门任务已完成或不在待办列表，跳过。")
         logger.set_task("shimen", "已跳过（此前已完成）", summary or "今日已完成")
-        return True
+        return "done"
     if not join_btn:
         logger.log(f"未找到师门任务「参加」按钮（卡片文本：{summary}）")
         logger.set_task("shimen", "失败/中断", "未找到参加按钮")
-        return False
+        return "failed"
 
     ctrl.click_norm(join_btn.cx, join_btn.cy, "师门任务-参加", bounds)
     time.sleep(1.5)
@@ -523,16 +699,31 @@ def run_shimen(ctrl: GameController, logger: WorkLogger) -> bool:
     last_tracker_txt = ""
     last_change_ts = time.time()
     empty_tracker_streak = 0
+    defeat_count = 0
+    fallback_clicks = 0
     max_deadline = time.time() + 18 * 60
 
     while time.time() < max_deadline:
         bounds, items = ctrl.capture_and_ocr()
 
-        # 仅关闭遮挡界面的「福利」广告弹窗
+        # 0. 检测战败 / 打不过
+        defeat_kw = detect_combat_defeat(items)
+        if defeat_kw:
+            defeat_count += 1
+            logger.log(f"⚠️ 师门任务检测到战败提示「{defeat_kw}」（第 {defeat_count} 次）")
+            dismiss_defeat_screen(ctrl, bounds, items)
+            if defeat_count >= 2:
+                logger.log("⏭️ 师门任务多次战败（打不过），自动退出当前任务并继续下一项。")
+                logger.set_task("shimen", "已跳过（打不过）", f"战败 {defeat_count} 次自动跳过")
+                return "skipped"
+            last_change_ts = time.time()
+            continue
+
+        # 关闭遮挡界面的弹窗
         if dismiss_blocking_popups(ctrl, bounds, items):
             continue
 
-        # 1. 最终结算完成框 -> 点击「确定」并关闭师门窗口（唯一收尾交接点）
+        # 1. 最终结算完成框 -> 点击「确定」并智能关闭师门窗口
         if find_first(items, "师门任务完成", region=(0.25, 0.25, 0.75, 0.50)):
             ok_btn = find_first(items, "确定", region=(0.35, 0.62, 0.65, 0.80))
             if ok_btn:
@@ -540,15 +731,17 @@ def run_shimen(ctrl: GameController, logger: WorkLogger) -> bool:
             else:
                 ctrl.click_norm(0.498, 0.713, "师门任务完成-确定(默认位)", bounds)
             time.sleep(1.0)
-            bounds2, items2 = ctrl.capture_and_ocr()
-            if find_first(items2, "自动完成任务", region=(0.55, 0.65, 0.85, 0.80)) or find_first(
-                items2, "门派关系", region=(0.75, 0.65, 0.95, 0.82)
-            ):
-                ctrl.click_norm(0.872, 0.298, "关闭师门界面", bounds2)
-                time.sleep(0.6)
+            for attempt in range(4):
+                bounds2, items2 = ctrl.capture_and_ocr()
+                if find_first(items2, "自动完成任务", region=(0.50, 0.60, 0.90, 0.85)) or find_first(
+                    items2, "门派关系", region=(0.70, 0.60, 0.98, 0.88)
+                ):
+                    close_overlay_smart(ctrl, bounds2, items2, attempt, "师门界面")
+                else:
+                    break
             logger.log("✅ 师门任务全部完成（10/10）。")
             logger.set_task("shimen", "已完成", "10/10 已完成并确认领奖")
-            return True
+            return "done"
 
         # 2. 启动交接点：师门面板的「去完成 / 继续任务」按钮
         start_btn = None
@@ -561,6 +754,7 @@ def run_shimen(ctrl: GameController, logger: WorkLogger) -> bool:
             started = True
             last_change_ts = time.time()
             empty_tracker_streak = 0
+            fallback_clicks = 0
             time.sleep(2.0)
             continue
 
@@ -570,6 +764,7 @@ def run_shimen(ctrl: GameController, logger: WorkLogger) -> bool:
             ensure_auto_combat(ctrl, bounds, items)
             last_change_ts = time.time()
             empty_tracker_streak = 0
+            fallback_clicks = 0
             time.sleep(3.0)
             continue
 
@@ -582,18 +777,25 @@ def run_shimen(ctrl: GameController, logger: WorkLogger) -> bool:
                 last_ring = cur_ring
                 last_tracker_txt = tracker_txt
                 last_change_ts = time.time()
+                fallback_clicks = 0
                 logger.log(f"📍 师门进度：{tracker_txt}")
                 logger.set_task("shimen", f"进行中（{cur_ring}/10）", tracker_txt)
             elif tracker_txt != last_tracker_txt:
                 last_tracker_txt = tracker_txt
                 last_change_ts = time.time()
+                fallback_clicks = 0
 
-            # 极端卡死兜底：只有连续 45 秒环数与任务文本毫无变化、既不寻路也无自动倒计时，才轻点一次任务栏恢复
+            # 极端卡死兜底：连续 45 秒毫无变化才轻点一次；连续 3 次兜底仍无进展则跳过进入下一项
             if (
                 time.time() - last_change_ts > 45.0
                 and not find_first(items, "自动寻路", region=(0.30, 0.15, 0.75, 0.50))
                 and not find_first(items, "秒后继续", region=(0.72, 0.86, 1.0, 1.0))
             ):
+                fallback_clicks += 1
+                if fallback_clicks >= 4:
+                    logger.log("⏭️ 师门任务长时间无进展（可能卡住或打不过），退出当前任务继续下一项。")
+                    logger.set_task("shimen", "已跳过（打不过）", "连续卡住自动跳过")
+                    return "skipped"
                 ctrl.click_norm(shimen_tracker.cx, shimen_tracker.cy, "师门超时兜底-轻点任务栏", bounds)
                 last_change_ts = time.time()
                 time.sleep(2.0)
@@ -609,7 +811,7 @@ def run_shimen(ctrl: GameController, logger: WorkLogger) -> bool:
                         if not t_chk or "已完成" in s_chk or "10/10" in s_chk:
                             logger.log("✅ 活动页面确认：师门任务已完成。")
                             logger.set_task("shimen", "已完成", "活动页面确认完成")
-                            return True
+                            return "done"
                         elif j_chk:
                             ctrl.click_norm(j_chk.cx, j_chk.cy, "师门任务-继续", b_chk)
                             empty_tracker_streak = 0
@@ -621,46 +823,64 @@ def run_shimen(ctrl: GameController, logger: WorkLogger) -> bool:
 
         time.sleep(2.5)
 
-    logger.set_task("shimen", "失败/中断", "超时退出")
-    return False
+    logger.set_task("shimen", "已跳过（打不过）", "超时自动跳过")
+    return "skipped"
 
 
 # ---------- 任务 2：宝图任务（纯启动 + 静默等待完成） ----------
 
-def run_baotu(ctrl: GameController, logger: WorkLogger) -> bool:
+def run_baotu(ctrl: GameController, logger: WorkLogger) -> str:
     """
     纯交接模式执行宝图任务：
     - 仅负责：活动页点击「参加」-> 店小二点击「听听无妨」-> 静默等待游戏打完 10 轮强盗。
+    - 若新号遇到战败/打不过或连续卡死，自动退出宝图并继续下一项任务。
+    返回："done" | "skipped" | "failed"
     """
     logger.set_task("baotu", "进行中", "打开活动页面接取")
     bounds, items = open_activity_panel(ctrl)
     if not is_activity_panel_open(items):
-        bounds, items = open_activity_panel(ctrl, max_retries=5)
+        bounds, items = open_activity_panel(ctrl, max_retries=6)
     if not is_activity_panel_open(items):
-        logger.log("⚠️ 未能打开活动页面，拒绝盲目跳过宝图任务。")
+        logger.log("⚠️ 未能打开活动页面，跳过宝图任务并继续后续任务。")
         logger.set_task("baotu", "失败/中断", "未能打开活动页面")
-        return False
+        return "failed"
 
     title, join_btn, summary = find_activity_card_join(items, "宝图任务")
     if not title or "已完成" in summary or "10/10" in summary:
         logger.log("宝图任务已完成或不在待办列表，跳过。")
         logger.set_task("baotu", "已跳过（此前已完成）", summary or "今日已完成")
-        return True
+        return "done"
     if not join_btn:
         logger.log(f"未找到宝图任务「参加」按钮（卡片文本：{summary}）")
         logger.set_task("baotu", "失败/中断", "未找到参加按钮")
-        return False
+        return "failed"
 
     ctrl.click_norm(join_btn.cx, join_btn.cy, "宝图任务-参加", bounds)
     time.sleep(1.5)
 
     accepted = False
     idle_empty = 0
+    defeat_count = 0
+    fallback_clicks = 0
     stuck_since = time.time()
     max_deadline = time.time() + 18 * 60
 
     while time.time() < max_deadline:
         bounds, items = ctrl.capture_and_ocr()
+
+        # 检测战败 / 打不过
+        defeat_kw = detect_combat_defeat(items)
+        if defeat_kw:
+            defeat_count += 1
+            logger.log(f"⚠️ 宝图任务检测到战败提示「{defeat_kw}」（第 {defeat_count} 次）")
+            dismiss_defeat_screen(ctrl, bounds, items)
+            if defeat_count >= 2:
+                logger.log("⏭️ 宝图任务多次战败（打不过），自动退出当前任务并继续下一项。")
+                logger.set_task("baotu", "已跳过（打不过）", f"战败 {defeat_count} 次自动跳过")
+                return "skipped"
+            stuck_since = time.time()
+            continue
+
         if dismiss_blocking_popups(ctrl, bounds, items):
             continue
 
@@ -670,7 +890,7 @@ def run_baotu(ctrl: GameController, logger: WorkLogger) -> bool:
             if not t_b or "已完成" in s_b or "10/10" in s_b:
                 logger.log("✅ 活动页面确认：宝图任务已完成。")
                 logger.set_task("baotu", "已完成", "活动页面确认完成")
-                return True
+                return "done"
             if j_b:
                 ctrl.click_norm(j_b.cx, j_b.cy, "宝图任务-重新参加", bounds)
                 time.sleep(1.5)
@@ -682,6 +902,7 @@ def run_baotu(ctrl: GameController, logger: WorkLogger) -> bool:
             ctrl.click_norm(listen_btn.cx, listen_btn.cy, "宝图-听听无妨", bounds)
             accepted = True
             stuck_since = time.time()
+            fallback_clicks = 0
             time.sleep(2.0)
             continue
 
@@ -691,6 +912,7 @@ def run_baotu(ctrl: GameController, logger: WorkLogger) -> bool:
             ensure_auto_combat(ctrl, bounds, items)
             idle_empty = 0
             stuck_since = time.time()
+            fallback_clicks = 0
             time.sleep(3.0)
             continue
 
@@ -701,7 +923,13 @@ def run_baotu(ctrl: GameController, logger: WorkLogger) -> bool:
             idle_empty = 0
             if find_first(items, "自动寻路", region=(0.30, 0.15, 0.75, 0.50)):
                 stuck_since = time.time()
+                fallback_clicks = 0
             elif time.time() - stuck_since > 45.0:
+                fallback_clicks += 1
+                if fallback_clicks >= 4:
+                    logger.log("⏭️ 宝图任务长时间无进展（可能打不过或卡住），退出当前任务继续下一项。")
+                    logger.set_task("baotu", "已跳过（打不过）", "连续卡住自动跳过")
+                    return "skipped"
                 ctrl.click_norm(bt_tracker.cx, bt_tracker.cy, "宝图超时兜底-轻点任务栏", bounds)
                 stuck_since = time.time()
             time.sleep(3.0)
@@ -713,7 +941,7 @@ def run_baotu(ctrl: GameController, logger: WorkLogger) -> bool:
             if idle_empty >= 2:
                 logger.log("✅ 宝图任务全部完成（10/10）。")
                 logger.set_task("baotu", "已完成", "10/10 强盗讨伐全部完成")
-                return True
+                return "done"
         elif not accepted and time.time() - stuck_since > 20.0:
             b_chk, i_chk = open_activity_panel(ctrl)
             if is_activity_panel_open(i_chk):
@@ -721,25 +949,79 @@ def run_baotu(ctrl: GameController, logger: WorkLogger) -> bool:
                 if not t_chk or "已完成" in s_chk or "10/10" in s_chk:
                     logger.log("✅ 活动页面确认：宝图任务已完成。")
                     logger.set_task("baotu", "已完成", "活动页面确认完成")
-                    return True
+                    return "done"
                 if j_chk:
                     ctrl.click_norm(j_chk.cx, j_chk.cy, "宝图任务-重新参加", b_chk)
                     stuck_since = time.time()
 
         time.sleep(2.5)
 
-    logger.set_task("baotu", "失败/中断", "超时退出")
-    return False
+    logger.set_task("baotu", "已跳过（打不过）", "超时自动跳过")
+    return "skipped"
 
 
-# ---------- 任务 3：秘境降妖（纯启动 + BOSS交接 + 通关离开） ----------
+def exit_mijing_safely(ctrl: GameController, logger: WorkLogger):
+    """主动安全退出秘境降妖（点击右侧「离开」并确认，或关闭秘境地图面板），返回主城以便执行下一项任务。"""
+    logger.log("🚪 正在主动退出秘境降妖...")
+    for attempt in range(8):
+        bounds, items = ctrl.capture_and_ocr()
+        if detect_combat_defeat(items):
+            dismiss_defeat_screen(ctrl, bounds, items)
+            continue
+        if dismiss_blocking_popups(ctrl, bounds, items):
+            continue
+        # 已经在主城/东海湾/非秘境界面，直接退出循环
+        if (
+            find_first(items, "东海湾", region=(0.04, 0.02, 0.25, 0.14))
+            or find_first(items, "长安城", region=(0.04, 0.02, 0.25, 0.14))
+            or find_first(items, "三界之中", region=(0.75, 0.18, 1.0, 0.45))
+        ) and not find_first(items, "剩余挑战次数", region=(0.35, 0.15, 0.75, 0.38)):
+            logger.log("✅ 已安全离开秘境降妖。")
+            return
+        # 退出确认弹窗 -> 点击「确定」
+        if find_first(items, "离开秘境", region=(0.20, 0.28, 0.80, 0.60)) or find_first(
+            items, "确认离开", region=(0.20, 0.28, 0.80, 0.60)
+        ):
+            ok_btn = find_first(items, "确定", exact=True, region=(0.45, 0.50, 0.75, 0.75))
+            if ok_btn:
+                ctrl.click_norm(ok_btn.cx, ok_btn.cy, "秘境-确定离开", bounds)
+                time.sleep(1.5)
+                continue
+        # 右侧「离开」按钮
+        leave_btn = find_first(items, "离开", exact=True, region=(0.86, 0.42, 0.99, 0.60))
+        if leave_btn:
+            ctrl.click_norm(leave_btn.cx, leave_btn.cy, "主动离开秘境", bounds)
+            time.sleep(1.5)
+            continue
+        # 若停在 BOSS 对话框（「进入战斗」），先点空白处/ESC 关掉对话框才能看到右侧「离开」
+        if find_first(items, "进入战斗", exact=True, region=(0.70, 0.50, 0.98, 0.88)):
+            ctrl.click_norm(0.35, 0.30, "关闭BOSS对话框", bounds)
+            time.sleep(0.8)
+            continue
+        # 若停在秘境选关面板 -> 关掉
+        if find_first(items, "剩余挑战次数", region=(0.35, 0.15, 0.75, 0.38)):
+            close_overlay_smart(ctrl, bounds, items, attempt + 2, "秘境面板")
+            continue
+        close_overlay_smart(ctrl, bounds, items, attempt, "秘境界面")
+        time.sleep(0.8)
 
-def run_mijing(ctrl: GameController, logger: WorkLogger) -> bool:
+
+def _detect_mijing_stage_text(items: List[OCRBox]) -> str:
+    for b in items:
+        if 0.74 <= b.cx <= 1.0 and 0.33 <= b.cy <= 0.52 and ("第" in b.text and "关" in b.text):
+            return b.text.strip()
+    return ""
+
+
+# ---------- 任务 3：秘境降妖（纯启动 + BOSS交接 + 通关/打不过主动离开） ----------
+
+def run_mijing(ctrl: GameController, logger: WorkLogger) -> str:
     """
     纯交接模式执行秘境降妖：
-    - 仅负责：活动页「参加」-> 云乐游「秘境降妖」-> 地图页「继续挑战」-> 进副本点一次「第X关」启动连战
-      -> 24/25 关 BOSS 对话框点「进入战斗」-> 通关后拾取金币并点「离开」。
-    - 1–23 关连战期间完全静默观望，绝不频繁点击任务栏干扰自动寻路。
+    - 正常通关后拾取金币并点「离开」；
+    - 若新号遇到打不过（检测到战败提示、同一 BOSS 连续挑战失败、或多次被传出秘境），
+      自动主动离开秘境并跳过本任务，继续执行下一项（如运镖）。
+    返回："done" | "skipped" | "failed"
     """
     logger.set_task("mijing", "进行中", "检查秘境状态")
     b0, i0 = ctrl.capture_and_ocr()
@@ -754,31 +1036,57 @@ def run_mijing(ctrl: GameController, logger: WorkLogger) -> bool:
     else:
         bounds, items = open_activity_panel(ctrl)
         if not is_activity_panel_open(items):
-            bounds, items = open_activity_panel(ctrl, max_retries=5)
+            bounds, items = open_activity_panel(ctrl, max_retries=6)
         if not is_activity_panel_open(items):
-            logger.log("⚠️ 未能打开活动页面，拒绝盲目跳过秘境降妖。")
+            logger.log("⚠️ 未能打开活动页面，跳过秘境降妖并继续后续任务。")
             logger.set_task("mijing", "失败/中断", "未能打开活动页面")
-            return False
+            return "failed"
         title, join_btn, summary = find_activity_card_join(items, "秘境降妖")
         if not title or "已完成" in summary or "25/25" in summary:
             logger.log("秘境降妖已完成或不在待办列表，跳过。")
             logger.set_task("mijing", "已跳过（此前已完成）", summary or "今日已完成")
-            return True
+            return "done"
         if not join_btn:
             logger.log(f"未找到秘境降妖「参加」按钮（卡片文本：{summary}）")
             logger.set_task("mijing", "失败/中断", "未找到参加按钮")
-            return False
+            return "failed"
         ctrl.click_norm(join_btn.cx, join_btn.cy, "秘境降妖-参加", bounds)
         time.sleep(1.5)
 
     initial_stage_clicked = False
     idle_since = time.time()
+    defeat_count = 0
+    reenter_count = 0
+    last_stage_text = ""
+    last_boss_stage = ""
+    same_boss_fight_clicks = 0
+    last_fight_click_ts = 0.0
     max_deadline = time.time() + 30 * 60
 
     while time.time() < max_deadline:
         bounds, items = ctrl.capture_and_ocr()
+
+        # 战败 / 打不过检测（新号核心保护）
+        defeat_kw = detect_combat_defeat(items)
+        if defeat_kw:
+            defeat_count += 1
+            logger.log(f"⚠️ 秘境降妖检测到战败提示「{defeat_kw}」（第 {defeat_count} 次）")
+            dismiss_defeat_screen(ctrl, bounds, items)
+            if defeat_count >= 2:
+                logger.log("⏭️ 秘境降妖多次战败（当前关卡打不过），主动退出秘境并继续下一项任务。")
+                exit_mijing_safely(ctrl, logger)
+                logger.set_task("mijing", "已跳过（打不过）", f"{last_stage_text or '秘境关卡'}战败自动退出")
+                return "skipped"
+            idle_since = time.time()
+            continue
+
         if dismiss_blocking_popups(ctrl, bounds, items):
             continue
+
+        cur_stage = _detect_mijing_stage_text(items)
+        if cur_stage and cur_stage != last_stage_text:
+            last_stage_text = cur_stage
+            same_boss_fight_clicks = 0
 
         # 0. 若仍停留在活动页面（例如点偏触发了活动说明浮层刚关掉），重新定位并点击「秘境降妖-参加」
         if not entered_dungeon and is_activity_panel_open(items):
@@ -786,7 +1094,7 @@ def run_mijing(ctrl: GameController, logger: WorkLogger) -> bool:
             if not t_m or "已完成" in s_m or "25/25" in s_m:
                 logger.log("✅ 活动页面确认：秘境降妖已完成。")
                 logger.set_task("mijing", "已完成", "活动页面确认完成")
-                return True
+                return "done"
             if j_m:
                 ctrl.click_norm(j_m.cx, j_m.cy, "秘境降妖-重新参加", bounds)
                 time.sleep(1.5)
@@ -810,10 +1118,10 @@ def run_mijing(ctrl: GameController, logger: WorkLogger) -> bool:
                 items, "进入秘境", region=(0.68, 0.65, 0.92, 0.90)
             )
             if zero_left and not go_btn:
-                ctrl.click_norm(0.868, 0.220, "关闭秘境面板(次数已用尽)", bounds)
-                logger.log("秘境降妖剩余挑战次数为 0，结束秘境阶段。")
-                logger.set_task("mijing", "已完成", "挑战次数已用尽")
-                return True
+                close_overlay_smart(ctrl, bounds, items, 2, "秘境面板")
+                logger.log("秘境降妖剩余挑战次数为 0，结束秘境阶段并进入下一项任务。")
+                logger.set_task("mijing", "已跳过（打不过）", "挑战次数已用尽")
+                return "skipped"
             if go_btn:
                 ctrl.click_norm(go_btn.cx, go_btn.cy, "秘境-继续挑战", bounds)
                 entered_dungeon = True
@@ -839,13 +1147,33 @@ def run_mijing(ctrl: GameController, logger: WorkLogger) -> bool:
             time.sleep(3.0)
             continue
 
-        # 4. BOSS 对话交接点（第 24、25 关等停在「进入战斗」-> 立即点击）
+        # 4. BOSS 对话交接点（「进入战斗」-> 防新号无限重试同一 BOSS）
         fight_btn = find_first(items, "进入战斗", exact=True, region=(0.70, 0.55, 0.98, 0.86))
         if fight_btn:
             entered_dungeon = True
-            ctrl.click_norm(fight_btn.cx, fight_btn.cy, "秘境BOSS-进入战斗", bounds)
-            idle_since = time.time()
-            time.sleep(2.0)
+            now_ts = time.time()
+            # 若同一关卡名重复出现「进入战斗」，或 2.5 分钟内再次弹出「进入战斗」，说明上一把没打过
+            same_stage = bool(last_stage_text and last_stage_text == last_boss_stage)
+            quick_repeat = last_fight_click_ts > 0 and (now_ts - last_fight_click_ts) < 150.0
+            if same_stage or quick_repeat:
+                same_boss_fight_clicks += 1
+            else:
+                same_boss_fight_clicks = 1
+            last_boss_stage = last_stage_text
+            last_fight_click_ts = now_ts
+
+            if same_boss_fight_clicks >= 3:
+                logger.log(
+                    f"⏭️ 检测到秘境同一 BOSS 连续挑战未通过（第 {same_boss_fight_clicks} 次弹出进入战斗，"
+                    f"关卡：{last_stage_text or '当前BOSS'}），判定打不过，主动退出秘境继续下一项！"
+                )
+                exit_mijing_safely(ctrl, logger)
+                logger.set_task("mijing", "已跳过（打不过）", f"{last_stage_text or 'BOSS关'}打不过自动退出")
+                return "skipped"
+
+            ctrl.click_norm(fight_btn.cx, fight_btn.cy, f"秘境BOSS-进入战斗(第{same_boss_fight_clicks}次)", bounds)
+            idle_since = now_ts
+            time.sleep(2.5)
             continue
 
         # 5. 通关收尾交接点：右侧出现「通关」+「离开」
@@ -859,7 +1187,7 @@ def run_mijing(ctrl: GameController, logger: WorkLogger) -> bool:
             time.sleep(1.5)
             logger.log("✅ 秘境降妖全关卡通关并已离开秘境。")
             logger.set_task("mijing", "已完成", "全关卡通关")
-            return True
+            return "done"
 
         # 6. 刚进秘境时启动首关点击 1 次；之后连战途中完全不乱点（仅连续 25 秒非战斗无动作才兜底点 1 次）
         if leave_btn:
@@ -876,7 +1204,7 @@ def run_mijing(ctrl: GameController, logger: WorkLogger) -> bool:
                 time.sleep(2.0)
                 continue
 
-        # 7. 若中途被传出回到东海湾 -> 活动页核验是否已完成或需重进
+        # 7. 若中途被传出回到东海湾 -> 活动页核验是否已完成或已失败传出
         if entered_dungeon and (
             find_first(items, "东海湾", region=(0.05, 0.03, 0.22, 0.12))
             or find_first(items, "三界之中", region=(0.75, 0.18, 1.0, 0.45))
@@ -887,9 +1215,14 @@ def run_mijing(ctrl: GameController, logger: WorkLogger) -> bool:
                 if not t_chk or "已完成" in s_chk or "25/25" in s_chk:
                     logger.log("✅ 活动页面确认：秘境降妖活跃已满（25/25）。")
                     logger.set_task("mijing", "已完成", "活动页面确认完成")
-                    return True
+                    return "done"
+                reenter_count += 1
+                if reenter_count >= 2:
+                    logger.log(f"⏭️ 秘境降妖连续 {reenter_count} 次未通关被传出（{s_chk}），判定打不过，跳过并继续下一项。")
+                    logger.set_task("mijing", "已跳过（打不过）", f"未通关被传出({s_chk})")
+                    return "skipped"
                 if j_chk:
-                    logger.log(f"检测到退出秘境但尚未完成（{s_chk}），重新进入检查剩余次数...")
+                    logger.log(f"检测到退出秘境但尚未完成（{s_chk}），尝试重进一次检查剩余次数...")
                     ctrl.click_norm(j_chk.cx, j_chk.cy, "秘境降妖-重新参加", b_chk)
                     entered_dungeon = False
                     initial_stage_clicked = False
@@ -899,8 +1232,9 @@ def run_mijing(ctrl: GameController, logger: WorkLogger) -> bool:
 
         time.sleep(2.0)
 
-    logger.set_task("mijing", "失败/中断", "超时退出")
-    return False
+    exit_mijing_safely(ctrl, logger)
+    logger.set_task("mijing", "已跳过（打不过）", "超时自动退出")
+    return "skipped"
 
 
 # ---------- 任务 4：运镖（3 次普通镖银 · 纯启动与趟间交接） ----------
@@ -925,37 +1259,50 @@ def accept_normal_escort_and_confirm(ctrl: GameController, bounds, items: List[O
     return False
 
 
-def run_yunbiao(ctrl: GameController, logger: WorkLogger) -> bool:
+def run_yunbiao(ctrl: GameController, logger: WorkLogger) -> str:
     logger.set_task("yunbiao", "进行中", "检查活动页面运镖次数")
 
     bounds, items = open_activity_panel(ctrl)
     if not is_activity_panel_open(items):
-        bounds, items = open_activity_panel(ctrl, max_retries=5)
+        bounds, items = open_activity_panel(ctrl, max_retries=6)
     if not is_activity_panel_open(items):
-        logger.log("⚠️ 未能打开活动页面，拒绝盲目跳过运镖任务。")
+        logger.log("⚠️ 未能打开活动页面，跳过运镖任务。")
         logger.set_task("yunbiao", "失败/中断", "未能打开活动页面")
-        return False
+        return "failed"
 
     title, join_btn, summary = find_activity_card_join(items, "运镖")
     if not title or "已完成" in summary or "3/3" in summary:
         logger.log("运镖任务已完成（3/3）或不在待办列表，跳过。")
         logger.set_task("yunbiao", "已跳过（此前已完成）", summary or "今日已完成")
-        return True
+        return "done"
     if not join_btn:
         logger.log(f"未找到运镖「参加」按钮（卡片文本：{summary}）")
         logger.set_task("yunbiao", "失败/中断", "未找到参加按钮")
-        return False
+        return "failed"
 
     ctrl.click_norm(join_btn.cx, join_btn.cy, "运镖-参加", bounds)
     time.sleep(1.5)
 
     seen_run = 0
     in_escort_map = False
+    defeat_count = 0
     last_dialog_check = time.time()
     max_deadline = time.time() + 15 * 60
 
     while time.time() < max_deadline:
         bounds, items = ctrl.capture_and_ocr()
+
+        defeat_kw = detect_combat_defeat(items)
+        if defeat_kw:
+            defeat_count += 1
+            logger.log(f"⚠️ 运镖遇到劫匪战败「{defeat_kw}」（第 {defeat_count} 次）")
+            dismiss_defeat_screen(ctrl, bounds, items)
+            if defeat_count >= 2:
+                logger.log("⏭️ 运镖多次战败（打不过劫匪），退出运镖任务。")
+                logger.set_task("yunbiao", "已跳过（打不过）", f"战败 {defeat_count} 次自动跳过")
+                return "skipped"
+            continue
+
         if dismiss_blocking_popups(ctrl, bounds, items):
             continue
 
@@ -965,7 +1312,7 @@ def run_yunbiao(ctrl: GameController, logger: WorkLogger) -> bool:
             if not t_y or "已完成" in s_y or "3/3" in s_y:
                 logger.log("✅ 活动页面确认：运镖任务已完成。")
                 logger.set_task("yunbiao", "已完成", "活动页面确认完成")
-                return True
+                return "done"
             if j_y:
                 ctrl.click_norm(j_y.cx, j_y.cy, "运镖-重新参加", bounds)
                 time.sleep(1.5)
@@ -1018,7 +1365,7 @@ def run_yunbiao(ctrl: GameController, logger: WorkLogger) -> bool:
                 if seen_run >= 3:
                     logger.log("✅ 全部 3/3 次运镖已完成！")
                     logger.set_task("yunbiao", "已完成", "3/3 普通镖银全部完成")
-                    return True
+                    return "done"
             else:
                 time.sleep(1.5)
                 continue
@@ -1037,7 +1384,7 @@ def run_yunbiao(ctrl: GameController, logger: WorkLogger) -> bool:
                 if not t_chk or "已完成" in s_chk or "3/3" in s_chk:
                     logger.log("✅ 活动页面确认：运镖任务（3/3）已全部完成。")
                     logger.set_task("yunbiao", "已完成", "3/3 普通镖银全部完成")
-                    return True
+                    return "done"
                 if j_chk:
                     ctrl.click_norm(j_chk.cx, j_chk.cy, "运镖-参加(前往郑镖头)", b_chk)
                     last_dialog_check = time.time()
@@ -1046,8 +1393,8 @@ def run_yunbiao(ctrl: GameController, logger: WorkLogger) -> bool:
 
         time.sleep(1.5)
 
-    logger.set_task("yunbiao", "失败/中断", "超时退出")
-    return False
+    logger.set_task("yunbiao", "已跳过（打不过）", "超时自动跳过")
+    return "skipped"
 
 
 CHEST_FALLBACK_X = {20: 0.360, 40: 0.472, 60: 0.596, 80: 0.715, 100: 0.834}
@@ -1175,10 +1522,11 @@ def main():
             if key not in task_map:
                 logger.log(f"跳过未知任务：{key}")
                 continue
-            ok = task_map[key](ctrl, logger)
-            if not ok:
-                logger.log(f"⛔ 任务「{key}」未确认完成，严格遵守顺序原则，立即停止后续任务（绝不乱序跳过）。")
-                sys.exit(1)
+            res = task_map[key](ctrl, logger)
+            if res == "skipped":
+                logger.log(f"⏭️ 任务「{key}」因打不过/无法继续已主动退出，自动进入下一项任务。")
+            elif res != "done":
+                logger.log(f"⚠️ 任务「{key}」未能正常完成，尝试清理当前界面后继续下一项任务。")
 
         final_verify(ctrl, logger, claim_chests=not args.no_claim_chests)
         logger.log(f"📝 工作记录已保存至：{logger.log_path}")

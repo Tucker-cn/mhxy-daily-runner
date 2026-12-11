@@ -5,6 +5,9 @@ logs/
 
 # 编译产物（各 Mac 首次运行自动用 swiftc 编译生成）
 scripts/vision_ocr
+app/AppIcon.iconset/
+*.app/
+*.icns
 
 # Python 缓存与 macOS 系统文件
 __pycache__/
