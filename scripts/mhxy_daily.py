@@ -577,6 +577,33 @@ def parse_activity_points(items: List[OCRBox]) -> Optional[int]:
     return None
 
 
+def is_on_daily_activity_tab(items: List[OCRBox]) -> bool:
+    """判断活动面板当前是否停留在「日常活动」标签页（而非「挑战活动」「竞技休闲」「即将开启」）。"""
+    # 若顶部出现「竞技活动 / 休闲活动 / 游乐活动」等子标签，说明在「竞技休闲」页
+    for non_daily in ("竞技活动", "休闲活动", "游乐活动", "剑会群雄", "天命之弈", "武神坛", "跨服擂台"):
+        if find_first(items, non_daily, region=(0.24, 0.18, 0.94, 0.72)):
+            return False
+    # 若卡片区已出现任意常见日常任务名，说明确实在「日常活动」页
+    for daily_kw in ("师门任务", "宝图任务", "秘境降妖", "运镖", "捉鬼任务", "抓鬼任务", "三界奇缘", "科举乡试", "封妖", "普通副本"):
+        if find_first(items, daily_kw, region=(0.24, 0.20, 0.94, 0.72)):
+            return True
+    return False
+
+
+def ensure_daily_activity_tab(
+    ctrl: GameController, bounds: Tuple[int, int, int, int], items: List[OCRBox]
+) -> Tuple[Tuple[int, int, int, int], List[OCRBox]]:
+    """确保活动面板切换到左侧「日常活动」标签页，避免停在「竞技休闲 / 挑战活动」导致误判四项日常已完成。"""
+    if is_on_daily_activity_tab(items):
+        return bounds, items
+    daily_tab = find_first(items, "日常活动", region=(0.06, 0.18, 0.28, 0.40))
+    if daily_tab:
+        ctrl.click_norm(daily_tab.cx, daily_tab.cy, "切换到日常活动标签页", bounds)
+        time.sleep(0.7)
+        return ctrl.capture_and_ocr()
+    return bounds, items
+
+
 def open_activity_panel(ctrl: GameController, max_retries: int = 8) -> Tuple[Tuple[int, int, int, int], List[OCRBox]]:
     overlay_attempts = 0
     miss_act_attempts = 0
@@ -584,7 +611,7 @@ def open_activity_panel(ctrl: GameController, max_retries: int = 8) -> Tuple[Tup
         bounds, items = ctrl.capture_and_ocr()
         if is_activity_panel_open(items):
             # 确保处于「日常活动」标签页
-            return bounds, items
+            return ensure_daily_activity_tab(ctrl, bounds, items)
         if detect_combat_defeat(items):
             dismiss_defeat_screen(ctrl, bounds, items)
             continue
